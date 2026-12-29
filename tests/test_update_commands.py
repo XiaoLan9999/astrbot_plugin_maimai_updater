@@ -178,6 +178,41 @@ class UpdateCommandTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("本地运行环境", event.messages[-1])
         self.assertEqual(self.plugin.pending_updates.state(self.plugin._input_key(event)), "absent")
 
+    async def test_unbind_during_sync_does_not_recreate_state(self):
+        async def sync(**kwargs):
+            await self.plugin.handle_plain_command(Event("水鱼解绑"))
+            return SyncResult("", 14205, 446)
+
+        self.plugin.service.sync_from_sgid_to_divingfish.side_effect = sync
+        event = Event(f"水鱼更新 {SGID}")
+        await self.plugin.handle_plain_command(event)
+        self.assertIn("绑定已变更", event.messages[-1])
+        self.assertNotIn("test:user", json.loads((Path(self.folder.name) / "users.json").read_text("utf-8")))
+        self.assertEqual(self.plugin.store.get("test:user").last_sync_at, 0)
+
+    async def test_rebind_during_failed_sync_ignores_late_error(self):
+        async def sync(**kwargs):
+            await self.plugin.store.set_import_token("test:user", "replacement")
+            raise RuntimeError("old request failed")
+
+        self.plugin.service.sync_from_sgid_to_divingfish.side_effect = sync
+        with self.assertLogs("maimai-test", level="ERROR"):
+            await self.plugin.handle_plain_command(Event(f"水鱼更新 {SGID}"))
+        restored = plugin_module.UserStore(self.folder.name).get("test:user")
+        self.assertEqual(restored.divingfish_import_token, "replacement")
+        self.assertEqual(restored.last_sync_result, "")
+
+    async def test_unbind_and_rebind_same_token_during_clear(self):
+        async def clear(**kwargs):
+            await self.plugin.unbind(Event())
+            await self.plugin.store.set_import_token("test:user", "import-token")
+            await self.plugin.store.set_sync_result("test:user", rating=999, result="new")
+
+        self.plugin.service.clear_divingfish_scores = clear
+        result = await self.plugin.clear_scores(Event(), "confirm")
+        self.assertIn("绑定已变更", result.text)
+        self.assertEqual(plugin_module.UserStore(self.folder.name).get("test:user").rating, 999)
+
     async def test_concurrent_followups_do_not_duplicate_update(self):
         await self.start()
         started, finish = asyncio.Event(), asyncio.Event()

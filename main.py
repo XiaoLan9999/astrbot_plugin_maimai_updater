@@ -41,6 +41,7 @@ PLAIN_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("setup", ("maimaisetup", "舞萌环境准备")),
 )
 
+BINDING_CHANGED = "水鱼绑定已变更，已忽略旧请求的本地结果。已发出的远端请求仍可能生效。"
 UPDATE_BOTH = "两种都开启"
 UPDATE_INLINE = "仅单条更新"
 UPDATE_CONVERSATION = "仅分步更新"
@@ -250,6 +251,9 @@ class MaimaiUpdaterPlugin(Star):
             return
 
         await self._send_text(event, "⏳ 正在用本次 SGID 拉取成绩并同步到水鱼，请稍候...")
+        if self.store.get(user_key) is not record:
+            await self._send_text(event, BINDING_CHANGED)
+            return
         try:
             result = await self.service.sync_from_sgid_to_divingfish(
                 sgid=sgid,
@@ -258,22 +262,25 @@ class MaimaiUpdaterPlugin(Star):
         except Exception as exc:
             logger.exception("[MaimaiUpdater] update failed")
             msg = self.service.describe_error(exc)
-            await self.store.set_sync_result(
-                user_key,
+            saved = await self.store.set_sync_result(
+                user_key, expected=record,
                 rating=record.rating,
                 result=f"失败：{msg}",
             )
-            await self._send_text(event, f"❌ 更新失败：{msg}")
+            await self._send_text(event, BINDING_CHANGED if saved is None else f"❌ 更新失败：{msg}")
             return
 
         summary = f"成功，同步 {result.score_count} 条成绩"
         if result.marked_score_count:
             summary += f"，含 {result.marked_score_count} 条特殊标识"
-        await self.store.set_sync_result(
-            user_key,
+        saved = await self.store.set_sync_result(
+            user_key, expected=record,
             rating=result.rating,
             result=summary,
         )
+        if saved is None:
+            await self._send_text(event, BINDING_CHANGED)
+            return
         lines = [
             "✅ 水鱼更新完成！",
             f"Rating：{result.rating or record.rating}",
@@ -414,6 +421,8 @@ class MaimaiUpdaterPlugin(Star):
             )
 
         await self._send_text(event, "⏳ 正在向水鱼发送清空成绩请求，请稍候...")
+        if self.store.get(user_key) is not record:
+            return self._message(BINDING_CHANGED)
         try:
             await self.service.clear_divingfish_scores(
                 import_token=record.divingfish_import_token,
@@ -421,17 +430,19 @@ class MaimaiUpdaterPlugin(Star):
         except Exception as exc:
             logger.exception("[MaimaiUpdater] clear failed")
             msg = self.service.describe_error(exc)
-            await self.store.set_sync_result(
-                user_key,
+            saved = await self.store.set_sync_result(
+                user_key, expected=record,
                 rating=record.rating,
                 result=f"清空失败：{msg}",
             )
-            return self._message(f"❌ 清空失败：{msg}")
+            return self._message(BINDING_CHANGED if saved is None else f"❌ 清空失败：{msg}")
 
-        await self.store.clear_local_profile(
-            user_key,
+        saved = await self.store.clear_local_profile(
+            user_key, expected=record,
             result="已向水鱼发送清空成绩请求",
         )
+        if saved is None:
+            return self._message(BINDING_CHANGED)
         return self._message("✅ 已向水鱼发送清空成绩请求。\n" + self._update_usage())
 
     @command("maimaistatus", alias={"水鱼状态"})

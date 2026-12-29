@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -70,6 +71,29 @@ class UtilsTest(unittest.TestCase):
         )
 
 class StorageTest(unittest.IsolatedAsyncioTestCase):
+    def test_invalid_store_never_becomes_an_empty_writable_store(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "users.json"
+            for raw in (b'{"existing":', b'[]', b'{"one": {}, "two": 42}', b'\xff'):
+                with self.subTest(raw=raw):
+                    path.write_bytes(raw)
+                    with self.assertRaisesRegex(RuntimeError, "users.json"):
+                        UserStore(tmp)
+                    self.assertEqual(path.read_bytes(), raw)
+
+    def test_read_error_requires_recovery_before_saving(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "users.json"
+            raw = b'{"one": {"rating": 321}, "two": {"rating": 654}}'
+            path.write_bytes(raw)
+            with patch.object(Path, "read_text", side_effect=PermissionError):
+                with self.assertRaisesRegex(RuntimeError, "users.json"):
+                    UserStore(tmp)
+            self.assertEqual(path.read_bytes(), raw)
+            restored = UserStore(tmp)
+            self.assertEqual(restored.get("one").rating, 321)
+            self.assertEqual(restored.get("two").rating, 654)
+
     async def test_user_store_roundtrip_and_unbind(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = UserStore(tmp)
