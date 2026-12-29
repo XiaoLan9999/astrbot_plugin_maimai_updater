@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -43,17 +43,15 @@ class UserStore:
 
     def _load(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        if not self.path.exists():
-            self._users = {}
-            return
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
-        except (json.JSONDecodeError, OSError):
-            self._users = {}
+        except FileNotFoundError:
             return
-        if not isinstance(raw, dict):
-            self._users = {}
-            return
+        except (ValueError, OSError):
+            # Never allow a later save to replace an unreadable store with an empty one.
+            raise RuntimeError("无法读取 users.json，请检查权限和文件内容，恢复后重载插件。") from None
+        if not isinstance(raw, dict) or not all(isinstance(item, dict) for item in raw.values()):
+            raise RuntimeError("users.json 结构异常，请恢复文件后重载插件。")
         self._users = {
             str(user_key): UserRecord.from_dict(record)
             for user_key, record in raw.items()
@@ -81,8 +79,8 @@ class UserStore:
 
     async def set_import_token(self, user_key: str, token: str) -> UserRecord:
         async with self._lock:
-            record = self.get(user_key)
-            record.divingfish_import_token = token
+            # Each binding has a new identity, even if the user reuses the same token.
+            record = replace(self.get(user_key), divingfish_import_token=token)
             self._users[user_key] = record
             await self.save()
             return record
@@ -93,8 +91,11 @@ class UserStore:
         *,
         rating: int,
         result: str,
-    ) -> UserRecord:
+        expected: UserRecord | None = None,
+    ) -> UserRecord | None:
         async with self._lock:
+            if expected is not None and self._users.get(user_key) is not expected:
+                return None
             record = self.get(user_key)
             record.rating = int(rating or record.rating or 0)
             record.last_sync_at = now_ts()
@@ -103,8 +104,12 @@ class UserStore:
             await self.save()
             return record
 
-    async def clear_local_profile(self, user_key: str, *, result: str) -> UserRecord:
+    async def clear_local_profile(
+        self, user_key: str, *, result: str, expected: UserRecord | None = None,
+    ) -> UserRecord | None:
         async with self._lock:
+            if expected is not None and self._users.get(user_key) is not expected:
+                return None
             record = self.get(user_key)
             record.rating = 0
             record.last_sync_at = now_ts()
